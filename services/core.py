@@ -64,7 +64,7 @@ def match(user,registry):
         r=next(iter(matches.values()))
         if ids and (r['carne'] not in ids or len(ids)>1): return None,'Conflicto carné/correo'
         return r,'Carné y correo' if byid and bye else 'Carné' if byid else 'Correo'
-    return None,'Nombre por validar' if any(key(r['nombre'])==key(user.get('name')) for r in registry) else 'Sin registro de beca'
+    return None,'Nombre por validar' if any(key(r['nombre'])==key(user.get('name')) for r in registry) else 'Sin identificadores Canvas' if not ids and not emails else 'Sin coincidencia en padrón'
 
 def dt(v):
     try:
@@ -92,16 +92,33 @@ def metrics(assignments, submissions, now):
         detail.append({'Actividad':a.get('name',''),'Vencimiento':due.isoformat(),'Entregada':completed,'Puntos':s.get('score'),'Puntos posibles':a.get('points_possible')})
     return {'Esperadas':expected,'Completadas':done,'Pendientes':expected-done,'Tardías':late,'Avance %':round(100*done/expected,2) if expected else None,'Actividades sin dato aplicable':unknown,'Detalle pendientes':' | '.join(pending)},detail
 
-def scan_course(api,course,sections,registry,now):
-    cid=course['id']; enroll=api.list_enrollments(cid); students={str(u['id']):u for u in api.list_course_students(cid)}
+def safe_error(exc):
+    # No mostrar cuerpos HTTP, URLs, tokens ni datos personales.
+    msg=str(exc)
+    code=re.search(r'\b(400|401|403|404|406|429|500|502|503|504)\b',msg)
+    if code: return 'HTTP '+code.group(1)
+    if 'Paginación' in msg: return 'Paginación incompleta'
+    if 'demasiado' in msg or 'timeout' in msg.lower(): return 'Tiempo de espera agotado'
+    return type(exc).__name__
+
+def scan_course(api,course,sections,registry,now,issues=None):
+    issues=[] if issues is None else issues
+    cid=course['id']; enroll=api.list_enrollments(cid)
+    def optional(stage, fn, default):
+        try: return fn()
+        except Exception as exc:
+            issues.append(stage+': '+safe_error(exc)); return default
+    students=optional('Directorio de estudiantes',lambda:{str(u['id']):u for u in api.list_course_students(cid)}, {})
     grouped=defaultdict(list)
     for e in enroll:
         if str(e.get('course_section_id')) in sections: grouped[str(e['user_id'])].append(e)
     if not grouped: return [],[]
-    assignments=api.list_assignments(cid); subs=defaultdict(dict)
+    assignments=optional('Actividades',lambda:api.list_assignments(cid),None); subs=defaultdict(dict); submissions_ok=assignments is not None
     if assignments:
-        for item in api.list_submissions(cid,student_ids=list(grouped),assignment_ids=[a['id'] for a in assignments]):
-            for s in item.get('submissions',[item]):
+        items=optional('Entregas',lambda:api.list_submissions(cid,student_ids=list(grouped),assignment_ids=[a['id'] for a in assignments]),None)
+        submissions_ok=items is not None
+        for item in items or []:
+            for s in item.get('submissions') or ([item] if 'assignment_id' in item else []):
                 uid=str(s.get('user_id') or item.get('user_id')); subs[uid][str(s.get('assignment_id'))]=s
     rows=[]; details=[]
     for uid, es in grouped.items():
@@ -109,7 +126,11 @@ def scan_course(api,course,sections,registry,now):
         r,method=match(user,registry); ids,emails=identity(user)
         grades=[e.get('grades') or {} for e in es]; scores={g.get('current_score') for g in grades if g.get('current_score') is not None}; finals={g.get('final_score') for g in grades if g.get('final_score') is not None}
         last=max((d for e in es if (d:=dt(e.get('last_activity_at')))),default=None); hours=round(max(0,(now-last).total_seconds()/3600),1) if last else None
-        m,detail=metrics(assignments,subs[uid],now)
+        m,detail=metrics(assignments or [],subs[uid],now)
+        if not submissions_ok:
+            m.update({k:None for k in ('Esperadas','Completadas','Pendientes','Tardías','Avance %','Actividades sin dato aplicable')}); m['Detalle pendientes']='Sin datos de actividades o entregas'
+        m['Identificadores Canvas disponibles']=', '.join(k for k in ('sis_user_id','login_id','email','integration_id') if user.get(k)) or 'Ninguno'
+        m['Estado consulta']='Parcial' if issues else 'Completa'
         row={'ID Canvas':uid,'Carné':r['carne'] if r else next(iter(ids)) if len(ids)==1 else '', 'Estudiante':user.get('name') or (r or {}).get('nombre',''), 'Correo':(r or {}).get('correo') or next(iter(sorted(emails)),''),'Cohorte':(r or {}).get('cohorte',''),'Beca':(r or {}).get('beca','Sin registro confirmado'),'Empresa':(r or {}).get('empresa',''),'Estado beca':(r or {}).get('estado','Sin confirmar'),'Situación original':(r or {}).get('situacion',''),'Carrera':(r or {}).get('carrera',''),'Asesor':(r or {}).get('asesor',''),'Coincidencia':method,'ID curso':str(cid),'Curso':course.get('name',''),'Sección':', '.join(sorted({sections[str(e['course_section_id'])] for e in es})),'Nota actual %':next(iter(scores)) if len(scores)==1 else None,'Nota final Canvas %':next(iter(finals)) if len(finals)==1 else None,'Horas desconexión':hours,'Riesgo desconexión':'Sin dato' if hours is None else 'Alto' if hours>72 else 'Medio' if hours>24 else 'Bajo','Fecha corte':now.isoformat(),**m}
         rows.append(row); details.extend({'ID Canvas':uid,'ID curso':str(cid),'Estudiante':row['Estudiante'],'Curso':row['Curso'],**d} for d in detail)
     return rows,details

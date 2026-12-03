@@ -19,6 +19,17 @@ class Test(unittest.TestCase):
         self.assertIsNone(match({'name':'Ejemplo'},[R])[0]); self.assertIsNone(match({'email':R['correo'],'sis_user_id':'999999'},[R])[0]); self.assertIsNone(match({'sis_user_id':'123456'},[R,{**R,'cohorte':'2027'}])[0])
     def test_metrics(self):
         a=[{'id':1,'due_at':'2026-12-02T00:00:00Z'},{'id':2,'due_at':'2026-12-05T00:00:00Z'},{'id':3,'due_at':'2026-12-02T00:00:00Z'}]; m,_=metrics(a,{'1':{'submitted_at':'2026-12-02T01:00:00Z'},'2':{}},NOW); self.assertEqual(m['Avance %'],100); self.assertEqual(m['Tardías'],1); self.assertEqual(m['Actividades sin dato aplicable'],1)
+    def test_partial_preserves_grades(self):
+        class Broken(Fake):
+            def list_submissions(self,cid,**kw): raise RuntimeError('HTTP 403')
+        issues=[]
+        a,d=scan_course(Broken(),{'id':5,'name':'Matemáticas'},{'10':'A'},[R],NOW,issues=issues)
+        self.assertEqual(a[0]['Nota actual %'],80)
+        self.assertIsNone(a[0]['Avance %'])
+        self.assertEqual(a[0]['Estado consulta'],'Parcial')
+        self.assertEqual(issues,['Entregas: HTTP 403'])
+    def test_missing_identifiers(self):
+        self.assertEqual(match({'name':'Otro'},[R])[1],'Sin identificadores Canvas')
     def test_scan_export(self):
         a,d=scan_course(Fake(),{'id':5,'name':'Matemáticas'},{'10':'A','20':'B'},[R],NOW); self.assertEqual(len(a),1); self.assertEqual(a[0]['Sección'],'A, B'); self.assertEqual(a[0]['Nota actual %'],80); self.assertEqual(a[0]['Riesgo desconexión'],'Medio'); df=pd.DataFrame(a); summary=consolidate(df); self.assertEqual(summary.iloc[0]['Cursos'],1); b=excel({'Consolidado':summary,'Detalle':df}); self.assertEqual(load_workbook(BytesIO(b)).sheetnames,['Consolidado','Detalle'])
 if __name__=='__main__':unittest.main()
