@@ -1,4 +1,4 @@
-    st.stop()
+st.stop()
 url = url.rstrip('/')
 canvas_url = canvas_url.rstrip('/')
 db=DB(url,key)
