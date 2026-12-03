@@ -101,7 +101,7 @@ def safe_error(exc):
     if 'demasiado' in msg or 'timeout' in msg.lower(): return 'Tiempo de espera agotado'
     return type(exc).__name__
 
-def scan_course(api,course,sections,registry,now,issues=None):
+def scan_course(api,course,sections,registry,now,issues=None,grades_only=False):
     issues=[] if issues is None else issues
     cid=course['id']; enroll=api.list_enrollments(cid)
     def optional(stage, fn, default):
@@ -113,7 +113,7 @@ def scan_course(api,course,sections,registry,now,issues=None):
     for e in enroll:
         if str(e.get('course_section_id')) in sections: grouped[str(e['user_id'])].append(e)
     if not grouped: return [],[]
-    assignments=optional('Actividades',lambda:api.list_assignments(cid),None); subs=defaultdict(dict); submissions_ok=assignments is not None
+    assignments=None if grades_only else optional('Actividades',lambda:api.list_assignments(cid),None); subs=defaultdict(dict); submissions_ok=assignments is not None
     if assignments:
         items=optional('Entregas',lambda:api.list_submissions(cid,student_ids=list(grouped),assignment_ids=[a['id'] for a in assignments]),None)
         submissions_ok=items is not None
@@ -128,9 +128,9 @@ def scan_course(api,course,sections,registry,now,issues=None):
         last=max((d for e in es if (d:=dt(e.get('last_activity_at')))),default=None); hours=round(max(0,(now-last).total_seconds()/3600),1) if last else None
         m,detail=metrics(assignments or [],subs[uid],now)
         if not submissions_ok:
-            m.update({k:None for k in ('Esperadas','Completadas','Pendientes','Tardías','Avance %','Actividades sin dato aplicable')}); m['Detalle pendientes']='Sin datos de actividades o entregas'
+            m.update({k:None for k in ('Esperadas','Completadas','Pendientes','Tardías','Avance %','Actividades sin dato aplicable')}); m['Detalle pendientes']='No solicitado: solo calificaciones' if grades_only else 'Sin datos de actividades o entregas'
         m['Identificadores Canvas disponibles']=', '.join(k for k in ('sis_user_id','login_id','email','integration_id') if user.get(k)) or 'Ninguno'
-        m['Estado consulta']='Parcial' if issues else 'Completa'
+        m['Estado consulta']='Parcial' if issues else 'Solo calificaciones' if grades_only else 'Completa'
         row={'ID Canvas':uid,'Carné':r['carne'] if r else next(iter(ids)) if len(ids)==1 else '', 'Estudiante':user.get('name') or (r or {}).get('nombre',''), 'Correo':(r or {}).get('correo') or next(iter(sorted(emails)),''),'Cohorte':(r or {}).get('cohorte',''),'Beca':(r or {}).get('beca','Sin registro confirmado'),'Empresa':(r or {}).get('empresa',''),'Estado beca':(r or {}).get('estado','Sin confirmar'),'Situación original':(r or {}).get('situacion',''),'Carrera':(r or {}).get('carrera',''),'Asesor':(r or {}).get('asesor',''),'Coincidencia':method,'ID curso':str(cid),'Curso':course.get('name',''),'Sección':', '.join(sorted({sections[str(e['course_section_id'])] for e in es})),'Nota actual %':next(iter(scores)) if len(scores)==1 else None,'Nota final Canvas %':next(iter(finals)) if len(finals)==1 else None,'Horas desconexión':hours,'Riesgo desconexión':'Sin dato' if hours is None else 'Alto' if hours>72 else 'Medio' if hours>24 else 'Bajo','Fecha corte':now.isoformat(),**m}
         rows.append(row); details.extend({'ID Canvas':uid,'ID curso':str(cid),'Estudiante':row['Estudiante'],'Curso':row['Curso'],**d} for d in detail)
     return rows,details
@@ -173,4 +173,19 @@ def reconcile(rows):
             for r in group:
                 if r['Estado beca']=='Sin confirmar':
                     r.update({f:known[0][f] for f in fields}); r['Coincidencia']='Identidad Canvas confirmada en otro curso'
+    return rows
+
+
+def confirm_matches(rows, registry, mapping):
+    """Apply explicit human confirmations, one Canvas user per registry identity."""
+    lookup={(r['carne'],r['cohorte']):r for r in registry}
+    used={(r['Carné'],r['Cohorte']):r['ID Canvas'] for r in rows if r['Estado beca']!='Sin confirmar'}
+    for uid, target in mapping.items():
+        target=tuple(target); r=lookup.get(target)
+        group=[x for x in rows if x['ID Canvas']==uid]
+        if not r or not group or target in used and used[target]!=uid: continue
+        if any(x['Estado beca']!='Sin confirmar' or 'Conflicto' in x['Coincidencia'] or (x['Carné'] and x['Carné']!=r['carne']) for x in group): continue
+        for x in group:
+            x.update({'Carné':r['carne'],'Cohorte':r['cohorte'],'Beca':r['beca'],'Empresa':r.get('empresa',''),'Estado beca':r['estado'],'Situación original':r.get('situacion',''),'Carrera':r.get('carrera',''),'Asesor':r.get('asesor',''),'Coincidencia':'Confirmación manual'})
+        used[target]=uid
     return rows

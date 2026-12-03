@@ -4,7 +4,7 @@ import pandas as pd
 import streamlit as st
 from services.db import DB
 from services.canvas_service import CanvasService
-from services.core import import_file,scan_course,consolidate,excel,FIELDS,carne,email,reconcile,safe_error
+from services.core import import_file,scan_course,consolidate,excel,FIELDS,carne,email,reconcile,safe_error,key,confirm_matches
 
 st.set_page_config(page_title='SISBE · AVE',page_icon='🎓',layout='wide')
 st.title('SISBE · AVE'); st.caption('Sistema de seguimiento académico de becarios | UVG')
@@ -102,16 +102,17 @@ if page=='Inicio y Canvas':
             selected=list(sec) if allsec else st.multiselect('Secciones · '+label(cid),list(sec),format_func=lambda k:sec[k],key='sec'+cid)
             if selected: selection[cid]={k:sec[k] for k in selected}
         cohorts=sorted({r['cohorte'] for r in registry}); cohort=st.multiselect('Cohortes del padrón (vacío = todas)',cohorts)
+        grades_only=st.radio('Tipo de informe',['Calificaciones (recomendado)','Calificaciones y entregas'])=='Calificaciones (recomendado)'
         if st.button('Generar resultados',type='primary',disabled=not selection or set(chosen)-set(s.sections)!=set()):
             now=datetime.now(timezone.utc); regs=[r for r in registry if not cohort or r['cohorte'] in cohort]; rows=[]; details=[]; errors=[]; bar=st.progress(0)
             for i,(cid,sec) in enumerate(selection.items()):
                 try:
                     course_issues=[]
-                    a,b=scan_course(s.api,courses[cid],sec,regs,now,issues=course_issues); rows+=a; details+=b
+                    a,b=scan_course(s.api,courses[cid],sec,regs,now,issues=course_issues,grades_only=grades_only); rows+=a; details+=b
                     errors.extend(label(cid)+' — '+issue for issue in course_issues)
                 except Exception as exc: errors.append(label(cid)+' — Inscripciones o procesamiento: '+safe_error(exc))
                 bar.progress((i+1)/len(selection),text=label(cid))
-            s.results=pd.DataFrame(reconcile(rows)); s.details=pd.DataFrame(details); s.errors=errors; s.scope={'cursos':selection,'cohortes':cohort,'fecha':now.isoformat()}; s.registry_at_cut=regs
+            s.results=pd.DataFrame(reconcile(rows)); s.details=pd.DataFrame(details); s.errors=errors; s.scope={'cursos':selection,'cohortes':cohort,'fecha':now.isoformat(),'modo':'Solo calificaciones' if grades_only else 'Calificaciones y entregas'}; s.registry_at_cut=regs
             st.success(f'{len(rows)} resultados estudiante-curso. Abra Resultados.')
             if errors: st.warning('Informe parcial: '+', '.join(errors))
 elif page=='Gestión de becarios':
@@ -156,12 +157,13 @@ elif page=='Gestión de becarios':
             except Exception as e: st.error(str(e))
 elif page=='Resultados':
     if 'results' not in s: st.info('Genere primero un corte en Inicio y Canvas.'); st.stop()
-    df=s.results; st.caption('Corte: '+s.scope['fecha']);
+    df=s.results; st.caption('Corte: '+s.scope['fecha']+' · '+s.scope.get('modo','Calificaciones y entregas'));
+    if s.scope.get('modo')=='Solo calificaciones': st.info('Informe de notas: no se consultaron entregas. El avance y las actividades pendientes no están disponibles.')
     if s.errors: st.error('Informe parcial: '+', '.join(s.errors)+'. No se puede guardar como corte completo.')
     if df.empty: st.warning('No se obtuvieron inscripciones activas.'); st.stop()
     confirmed=df['Estado beca']!='Sin confirmar'; matched=set(zip(df.loc[confirmed,'Carné'],df.loc[confirmed,'Cohorte'])); absent=pd.DataFrame([r for r in s.registry_at_cut if (r['carne'],r['cohorte']) not in matched]).drop(columns=['correo_personal'],errors='ignore')
     a,b,c=st.columns(3); a.metric('Estudiantes consultados',df['ID Canvas'].nunique()); b.metric('Con registro vinculado',df.loc[confirmed,'ID Canvas'].nunique()); c.metric('Registros sin vincular en alcance',len(absent))
-    mode=st.radio('Población',['Con registro de beca','Todos','Sin vinculación confirmada'],horizontal=True); view=df[confirmed] if mode=='Con registro de beca' else df[~confirmed] if mode=='Sin vinculación confirmada' else df
+    mode=st.radio('Población',['Con registro de beca','Todos','Sin vinculación confirmada'],horizontal=True,index=0 if confirmed.any() else 1); view=df[confirmed] if mode=='Con registro de beca' else df[~confirmed] if mode=='Sin vinculación confirmada' else df
     for col in ['Cohorte','Beca','Empresa','Estado beca','Curso','Riesgo desconexión']:
         selected=st.multiselect(col,sorted(view[col].dropna().unique().tolist()),key='filter'+col)
         if selected: view=view[view[col].isin(selected)]
@@ -178,13 +180,31 @@ elif page=='Resultados':
     with tabs[4]:
         st.subheader('Diagnóstico de vinculación')
         st.dataframe(df.groupby(['Coincidencia','Identificadores Canvas disponibles'],dropna=False)['ID Canvas'].nunique().reset_index(name='Estudiantes'),hide_index=True)
-        st.dataframe(df[~confirmed],hide_index=True); st.caption('Revise los identificadores disponibles, permisos del token y cohorte. No se vincula automáticamente por nombre.')
+        st.dataframe(df[~confirmed],hide_index=True)
+        st.caption('Confirme la identidad con el padrón institucional antes de vincular. No se vincula automáticamente por nombre.')
+        candidates=df[~confirmed & ~df['Coincidencia'].str.contains('Conflicto',na=False)].drop_duplicates('ID Canvas')
+        if not candidates.empty:
+            people={r['ID Canvas']:r['Estudiante'] for _,r in candidates.iterrows()}
+            uid=st.selectbox('Estudiante Canvas por validar',list(people),format_func=lambda u:f'{people[u]} · {u}')
+            available=[r for r in s.registry_at_cut if (r['carne'],r['cohorte']) not in matched]
+            def words(name): return sorted(key(w) for w in str(name).split() if key(w))
+            available.sort(key=lambda r:(words(r['nombre'])!=words(people[uid]),r['nombre']))
+            choices={(r['carne'],r['cohorte']):r for r in available}
+            if choices:
+                target=st.selectbox('Registro de beca',list(choices),index=None,format_func=lambda t:f"{choices[t]['nombre']} · {t[0]} · {t[1]} · {choices[t]['beca']}")
+                checked=st.checkbox('He verificado que ambos registros pertenecen al mismo estudiante',key='confirm_identity')
+                if st.button('Confirmar vinculación',disabled=not checked or target is None):
+                    updated=pd.DataFrame(confirm_matches(df.to_dict('records'),s.registry_at_cut,{uid:target}))
+                    if (updated.loc[updated['ID Canvas']==uid,'Coincidencia']=='Confirmación manual').any():
+                        s.results=updated; st.rerun()
+                    else: st.error('No se pudo confirmar: existe un conflicto de identidad o un carné ya asignado.')
+            st.caption('Las confirmaciones se conservan en este corte y su historial, no se reutilizan automáticamente en nuevos cortes.')
     executive=view.groupby(['Beca','Empresa'],dropna=False).agg(Becarios=('ID Canvas','nunique'),Resultados=('ID curso','size'),Nota_media=('Nota actual %','mean'),Avance_medio=('Avance %','mean')).reset_index()
     with tabs[5]:
         st.caption('Medias por inscripción estudiante-curso; no ponderadas por créditos.')
         st.dataframe(executive,hide_index=True)
     detail=s.details; detail=detail.merge(view[['ID Canvas','ID curso']].drop_duplicates(),on=['ID Canvas','ID curso']) if not detail.empty else detail
-    st.download_button('Descargar informe Excel',excel({'Consolidado':summary,'Por curso':view,'Actividades':detail,'Por beca':executive,'Sin vincular':absent,'Alcance':pd.DataFrame([{'Fecha':s.scope['fecha'],'Cursos y secciones':json.dumps(s.scope['cursos'],ensure_ascii=False),'Cohortes':', '.join(s.scope['cohortes']) or 'Todas','Errores':', '.join(s.errors) or 'Ninguno'}])}),'SISBE_resultados.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    st.download_button('Descargar informe Excel',excel({'Consolidado':summary,'Por curso':view,'Actividades':detail,'Por beca':executive,'Sin vincular':absent,'Alcance':pd.DataFrame([{'Fecha':s.scope['fecha'],'Cursos y secciones':json.dumps(s.scope['cursos'],ensure_ascii=False),'Cohortes':', '.join(s.scope['cohortes']) or 'Todas','Modo':s.scope.get('modo','Calificaciones y entregas'),'Errores':', '.join(s.errors) or 'Ninguno'}])}),'SISBE_resultados.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     if st.button('Guardar corte completo en historial',disabled=bool(s.errors) or not confirmed.any()):
         try: db.insert('cortes',{'alcance':s.scope,'resultados':json.loads(df.to_json(orient='records'))}); st.success('Corte guardado.')
         except Exception as e: st.error(str(e))
