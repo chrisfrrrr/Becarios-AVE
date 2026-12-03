@@ -1,17 +1,12 @@
-# SISBE-AVE | versión 0.1 (piloto)
+# SISBE-AVE | versión 0.2 (piloto)
 
 Aplicación independiente de Alerta Temprana. Reutiliza el cliente Canvas del ZIP original, con protección adicional de paginación y redirecciones. No modifica el repositorio anterior ni realiza escrituras en Canvas.
 
 ## 1. Supabase (proyecto nuevo)
 1. Cree un proyecto nuevo, no utilice el de Alerta Temprana.
-2. En SQL Editor ejecute una sola vez `sql/schema.sql` completo. Crea cuatro tablas, roles y políticas RLS. No hay datos iniciales ni contraseñas.
-3. En Authentication > Users cree la cuenta institucional con correo y contraseña. Deshabilite el registro público en la configuración de Auth. Copie el UUID del usuario.
-4. Ejecute en SQL Editor, sustituyendo el UUID:
-   ```sql
-   insert into public.sisbe_users(user_id,role) values ('UUID_DEL_USUARIO','admin');
-   ```
-   Para una cuenta de consulta use `reader`. Ambos roles pueden consultar el padrón y cortes; solo admin puede editar e importar o guardar cortes. No compartir cuentas.
-5. Obtenga Project URL y la clave pública anon (legacy JWT). No use service_role. Configure la expiración de sesión conforme a las políticas UVG. Si vence, vuelva a iniciar sesión.
+2. En SQL Editor ejecute `sql/schema.sql` en un proyecto nuevo. Si ya instaló v0.1, ejecute únicamente `sql/migrate_v01.sql` para conservar los datos existentes.
+3. No cree usuarios de Supabase. Obtenga Project URL y la clave privada legacy `service_role` del proyecto nuevo. Guárdela exclusivamente en Secrets del servidor. Nunca use una clave anon para esta versión.
+4. RLS permanece habilitada; anon y authenticated no tienen acceso a las tablas. El backend usa service_role, que omite RLS. No hay login ni roles internos: cualquier visitante autorizado a acceder a la app puede consultar, editar y exportar datos. Por ello es obligatorio limitar el acceso mediante el alojamiento privado o la red institucional. Un repositorio privado por sí solo no protege la app.
 
 ## 2. GitHub y Streamlit
 1. Cree un repositorio **privado** nuevo. Suba el contenido de este ZIP, incluyendo `.streamlit/config.toml`, no la carpeta externa. No suba Excel institucionales, tokens, ni secretos. 
@@ -19,11 +14,11 @@ Aplicación independiente de Alerta Temprana. Reutiliza el cliente Canvas del ZI
 3. En Advanced settings > Secrets pegue los tres campos de `.streamlit/secrets.example.toml` con sus valores reales:
    ```toml
    SUPABASE_URL = "https://TU-PROYECTO.supabase.co"
-   SUPABASE_ANON_KEY = "TU-CLAVE-ANON"
+   SUPABASE_SERVICE_ROLE_KEY = "TU-CLAVE-PRIVADA-SERVICE-ROLE"
    CANVAS_URL = "https://uvg.instructure.com"
    ```
 4. Mantenga la app privada/restringida y valide que la institución autoriza el almacenamiento y procesamiento de estos datos en los proveedores elegidos. No publique reportes en enlaces abiertos.
-5. Deploy e inicie sesión con la cuenta autorizada.
+5. Deploy en un entorno de acceso restringido. Abra la app directamente; no hay login interno.
 
 Local: `python -m venv .venv`, active el entorno, `pip install -r requirements.txt`, copie secrets.example.toml a `.streamlit/secrets.toml`, complete valores y ejecute `streamlit run app.py`.
 
@@ -43,4 +38,4 @@ Inicio y Canvas > token de lectura con permisos de cursos, secciones, inscripcio
 - Los datos y porcentajes son del momento de consulta, no certificación académica ni historial oficial.
 
 ## 6. Verificación y pendientes
-`python -m unittest discover -s tests -v` ejecuta pruebas sintéticas de importación, identidad, métricas, secciones duplicadas y Excel. Se comprobó la lectura de los dos archivos reales. No se ha conectado a Canvas ni a Supabase reales; valide los permisos, RLS con usuarios admin/reader/no autorizado, fechas diferenciadas y notas de una muestra contra Canvas antes de producción. SQL no ejecutado contra servidor. No se incluye la base de bienestar del ZIP original para evitar replicar datos personales; el asesor puede cargarse mediante el padrón/edición manual. Pendientes de una siguiente iteración: vínculo manual persistente Canvas-ID, informes PDF y ZIP de fichas, gráficos longitudinales, historial de cambios por campo, sincronización de bienestar, gestión detallada de múltiples becas simultáneas, catálogo separado y ponderaciones. No hay automatizaciones ni envío de correos. Las tablas utilizan carné/cohorte y una beca por clave; los cortes guardan resultados por curso, no el detalle de actividades. La aplicación debe considerarse un piloto hasta validar con datos y credenciales reales.
+`python -m unittest discover -s tests -v` ejecuta pruebas sintéticas de importación, identidad, métricas, secciones duplicadas y Excel. Se comprobó la lectura de los dos archivos reales. No se ha conectado a Canvas ni a Supabase reales; valide los permisos, denegación de acceso directo con anon/authenticated y acceso del backend con service_role, fechas diferenciadas y notas de una muestra contra Canvas antes de producción. SQL no ejecutado contra servidor. No se incluye la base de bienestar del ZIP original para evitar replicar datos personales; el asesor puede cargarse mediante el padrón/edición manual. Pendientes de una siguiente iteración: vínculo manual persistente Canvas-ID, informes PDF y ZIP de fichas, gráficos longitudinales, historial de cambios por campo, sincronización de bienestar, gestión detallada de múltiples becas simultáneas, catálogo separado y ponderaciones. No hay automatizaciones ni envío de correos. Las tablas utilizan carné/cohorte y una beca por clave; los cortes guardan resultados por curso, no el detalle de actividades. La aplicación debe considerarse un piloto hasta validar con datos y credenciales reales.

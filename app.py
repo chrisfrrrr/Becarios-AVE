@@ -10,29 +10,15 @@ st.set_page_config(page_title='SISBE · AVE',page_icon='🎓',layout='wide')
 st.title('SISBE · AVE'); st.caption('Sistema de seguimiento académico de becarios | UVG')
 s=st.session_state
 try:
-    url=st.secrets['SUPABASE_URL']; key=st.secrets['SUPABASE_ANON_KEY']; canvas_url=st.secrets.get('CANVAS_URL','https://uvg.instructure.com')
+    url=st.secrets['SUPABASE_URL']; key=st.secrets['SUPABASE_SERVICE_ROLE_KEY']; canvas_url=st.secrets.get('CANVAS_URL','https://uvg.instructure.com')
     if not url.startswith('https://') or not canvas_url.startswith('https://'): raise ValueError('HTTPS requerido')
 except Exception:
-    st.error('Configure SUPABASE_URL, SUPABASE_ANON_KEY y CANVAS_URL en los secretos. Consulte README.'); st.stop()
-db=DB(url,key,s.get('jwt'))
-if not s.get('jwt'):
-    with st.form('login'):
-        mail=st.text_input('Correo autorizado'); pwd=st.text_input('Contraseña',type='password'); go=st.form_submit_button('Ingresar')
-    if go:
-        try:
-            auth=db.login(mail,pwd); s.jwt=auth['access_token']; st.rerun()
-        except Exception: st.error('No se pudo autenticar. Verifique sus credenciales.')
-    st.stop()
-if st.sidebar.button('Cerrar sesión'):
+    st.error('Configure SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY y CANVAS_URL en los secretos. Consulte README.'); st.stop()
+db=DB(url,key)
+st.sidebar.caption('Uso institucional restringido')
+if st.sidebar.button('Limpiar sesión de Canvas'):
     s.clear(); st.rerun()
-try:
-    roles=db.rows('sisbe_users',{'select':'role'}); role=roles[0]['role'] if roles else None
-    if not role: st.error('Usuario sin autorización institucional.'); st.stop()
-except Exception:
-    st.error('Sesión vencida o base no configurada. Cierre sesión e ingrese nuevamente.'); st.stop()
-admin=role=='admin'
 page=st.sidebar.radio('Menú',['Inicio y Canvas','Gestión de becarios','Resultados','Historial'])
-st.sidebar.caption('Rol: '+role)
 try: registry=db.rows('becarios',{'order':'carne,cohorte'})
 except Exception: st.error('No se pudo consultar el registro de becarios.'); st.stop()
 if page=='Inicio y Canvas':
@@ -75,7 +61,6 @@ if page=='Inicio y Canvas':
 elif page=='Gestión de becarios':
     st.subheader('Padrón institucional')
     display=pd.DataFrame(registry).drop(columns=['correo_personal'],errors='ignore'); st.dataframe(display,hide_index=True,use_container_width=True)
-    if not admin: st.info('Solo administradores pueden modificar el padrón.'); st.stop()
     st.subheader('Importación masiva')
     files=st.file_uploader('Excel o CSV',type=['xlsx','csv'],accept_multiple_files=True)
     cohorts={f.name:st.text_input('Cohorte · '+f.name,key='coh'+f.name) for f in files}
@@ -141,7 +126,7 @@ elif page=='Resultados':
         st.dataframe(executive,hide_index=True)
     detail=s.details; detail=detail.merge(view[['ID Canvas','ID curso']].drop_duplicates(),on=['ID Canvas','ID curso']) if not detail.empty else detail
     st.download_button('Descargar informe Excel',excel({'Consolidado':summary,'Por curso':view,'Actividades':detail,'Por beca':executive,'Sin vincular':absent,'Alcance':pd.DataFrame([{'Fecha':s.scope['fecha'],'Cursos y secciones':json.dumps(s.scope['cursos'],ensure_ascii=False),'Cohortes':', '.join(s.scope['cohortes']) or 'Todas','Errores':', '.join(s.errors) or 'Ninguno'}])}),'SISBE_resultados.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-    if admin and st.button('Guardar corte completo en historial',disabled=bool(s.errors)):
+    if st.button('Guardar corte completo en historial',disabled=bool(s.errors)):
         try: db.insert('cortes',{'alcance':s.scope,'resultados':json.loads(df.to_json(orient='records'))}); st.success('Corte guardado.')
         except Exception as e: st.error(str(e))
 else:
