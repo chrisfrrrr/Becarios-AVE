@@ -1,26 +1,16 @@
-import json
-from datetime import datetime,timezone
-import pandas as pd
-import streamlit as st
-from services.db import DB
-from services.canvas_service import CanvasService
-from services.core import import_file,scan_course,consolidate,excel,FIELDS,carne,email,reconcile
-
-st.set_page_config(page_title='SISBE · AVE',page_icon='🎓',layout='wide')
-st.title('SISBE · AVE'); st.caption('Sistema de seguimiento académico de becarios | UVG')
-s=st.session_state
-try:
-    url=st.secrets['SUPABASE_URL']; key=st.secrets['SUPABASE_SERVICE_ROLE_KEY']; canvas_url=st.secrets.get('CANVAS_URL','https://uvg.instructure.com')
-    if not url.startswith('https://') or not canvas_url.startswith('https://'): raise ValueError('HTTPS requerido')
-except Exception:
-    st.error('Configure SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY y CANVAS_URL en los secretos. Consulte README.'); st.stop()
+    st.stop()
+url = url.rstrip('/')
+canvas_url = canvas_url.rstrip('/')
 db=DB(url,key)
 st.sidebar.caption('Uso institucional restringido')
 if st.sidebar.button('Limpiar sesión de Canvas'):
     s.clear(); st.rerun()
 page=st.sidebar.radio('Menú',['Inicio y Canvas','Gestión de becarios','Resultados','Historial'])
 try: registry=db.rows('becarios',{'order':'carne,cohorte'})
-except Exception: st.error('No se pudo consultar el registro de becarios.'); st.stop()
+except RuntimeError as exc:
+    st.error(str(exc)); st.caption('401/403: revise la clave y su proyecto. 404: verifique que ejecutó schema.sql.'); st.stop()
+except Exception as exc:
+    st.error('No se pudo consultar el registro de becarios (' + type(exc).__name__ + '). Revise conectividad y URL.'); st.stop()
 if page=='Inicio y Canvas':
     st.metric('Registros de becas',len(registry)); st.caption('Solo inscripciones activas y cursos/secciones seleccionados. El token permanece en la sesión.')
     with st.form('canvas'):
