@@ -1,4 +1,68 @@
-st.stop()
+import json
+from datetime import datetime,timezone
+import pandas as pd
+import streamlit as st
+from services.db import DB
+from services.canvas_service import CanvasService
+from services.core import import_file,scan_course,consolidate,excel,FIELDS,carne,email,reconcile
+
+st.set_page_config(page_title='SISBE · AVE',page_icon='🎓',layout='wide')
+st.title('SISBE · AVE'); st.caption('Sistema de seguimiento académico de becarios | UVG')
+s=st.session_state
+from urllib.parse import urlsplit
+import os
+
+# Never print secret values or raw exceptions from configuration parsing.
+try:
+    secrets = st.secrets.to_dict()
+except FileNotFoundError:
+    secrets = {}
+except Exception as exc:
+    st.error('No se pudieron leer los Secrets de Streamlit (' + type(exc).__name__ + '). Revise el formato TOML en Settings > Secrets.')
+    st.stop()
+
+def config(name, default=''):
+    value = secrets.get(name, os.environ.get(name, default))
+    if not isinstance(value, str):
+        return '', 'Debe ser texto entre comillas.'
+    value = value.strip()
+    if not value:
+        return '', 'No configurado o vacío. Debe estar en el nivel principal de Secrets.'
+    return value, None
+
+url, uerr = config('SUPABASE_URL')
+key, kerr = config('SUPABASE_SERVICE_ROLE_KEY')
+canvas_url, cerr = config('CANVAS_URL', 'https://uvg.instructure.com')
+
+def valid_url(value):
+    try:
+        parts = urlsplit(value)
+        return parts.scheme == 'https' and bool(parts.hostname) and not parts.username and not parts.password and not parts.query and not parts.fragment and parts.path in ('', '/') and not any(c.isspace() for c in value)
+    except ValueError:
+        return False
+
+if not uerr and (not valid_url(url) or 'TU-PROYECTO' in url.upper()):
+    uerr = 'Use la URL base HTTPS real del proyecto, sin rutas adicionales.'
+if not cerr and not valid_url(canvas_url):
+    cerr = 'Use la URL base HTTPS de Canvas, sin rutas adicionales.'
+if not kerr and (key.startswith('sb_publishable_') or key.upper().startswith('TU-') or any(c.isspace() for c in key)):
+    kerr = 'Use la clave privada del proyecto, sin espacios internos ni valores de ejemplo.'
+if not kerr and key.count('.') == 2:
+    try:
+        import base64
+        payload = key.split('.')[1]
+        role = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4))).get('role')
+        if role != 'service_role':
+            kerr = 'La clave JWT no tiene el rol service_role.'
+    except Exception:
+        kerr = 'La clave JWT tiene un formato inválido.'
+if uerr or kerr or cerr:
+    st.error('Configuración incompleta. Revise los siguientes campos en Settings > Secrets.')
+    for name, err in [('SUPABASE_URL', uerr), ('SUPABASE_SERVICE_ROLE_KEY', kerr), ('CANVAS_URL', cerr)]:
+        if err: st.warning(name + ': ' + err)
+        else: st.success(name + ': configurado')
+    st.caption('SISBE v0.2.1 · Diagnóstico seguro: no se muestran valores privados.')
+    st.stop()
 url = url.rstrip('/')
 canvas_url = canvas_url.rstrip('/')
 db=DB(url,key)
