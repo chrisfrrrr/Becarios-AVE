@@ -1,0 +1,152 @@
+import json
+from datetime import datetime,timezone
+import pandas as pd
+import streamlit as st
+from services.db import DB
+from services.canvas_service import CanvasService
+from services.core import import_file,scan_course,consolidate,excel,FIELDS,carne,email,reconcile
+
+st.set_page_config(page_title='SISBE · AVE',page_icon='🎓',layout='wide')
+st.title('SISBE · AVE'); st.caption('Sistema de seguimiento académico de becarios | UVG')
+s=st.session_state
+try:
+    url=st.secrets['SUPABASE_URL']; key=st.secrets['SUPABASE_ANON_KEY']; canvas_url=st.secrets.get('CANVAS_URL','https://uvg.instructure.com')
+    if not url.startswith('https://') or not canvas_url.startswith('https://'): raise ValueError('HTTPS requerido')
+except Exception:
+    st.error('Configure SUPABASE_URL, SUPABASE_ANON_KEY y CANVAS_URL en los secretos. Consulte README.'); st.stop()
+db=DB(url,key,s.get('jwt'))
+if not s.get('jwt'):
+    with st.form('login'):
+        mail=st.text_input('Correo autorizado'); pwd=st.text_input('Contraseña',type='password'); go=st.form_submit_button('Ingresar')
+    if go:
+        try:
+            auth=db.login(mail,pwd); s.jwt=auth['access_token']; st.rerun()
+        except Exception: st.error('No se pudo autenticar. Verifique sus credenciales.')
+    st.stop()
+if st.sidebar.button('Cerrar sesión'):
+    s.clear(); st.rerun()
+try:
+    roles=db.rows('sisbe_users',{'select':'role'}); role=roles[0]['role'] if roles else None
+    if not role: st.error('Usuario sin autorización institucional.'); st.stop()
+except Exception:
+    st.error('Sesión vencida o base no configurada. Cierre sesión e ingrese nuevamente.'); st.stop()
+admin=role=='admin'
+page=st.sidebar.radio('Menú',['Inicio y Canvas','Gestión de becarios','Resultados','Historial'])
+st.sidebar.caption('Rol: '+role)
+try: registry=db.rows('becarios',{'order':'carne,cohorte'})
+except Exception: st.error('No se pudo consultar el registro de becarios.'); st.stop()
+if page=='Inicio y Canvas':
+    st.metric('Registros de becas',len(registry)); st.caption('Solo inscripciones activas y cursos/secciones seleccionados. El token permanece en la sesión.')
+    with st.form('canvas'):
+        token=st.text_input('Token de Canvas',type='password'); connect=st.form_submit_button('Conectar y listar cursos')
+    if connect:
+        s.pop('courses',None); s.pop('api',None); s.pop('sections',None); s.pop('results',None); s.pop('details',None)
+        try:
+            api=CanvasService(canvas_url,token); res=api.test_connection()
+            if not res.ok: raise RuntimeError(res.message)
+            s.courses=api.list_courses(); s.api=api; s.sections={}; st.success('Conexión establecida.')
+        except Exception as e: st.error(str(e))
+    if 'api' in s:
+        courses={str(c['id']):c for c in s.courses}; label=lambda k:f"{courses[k].get('name','Curso')} · {k}"
+        allc=st.checkbox('Todos los cursos disponibles'); chosen=list(courses) if allc else st.multiselect('Cursos',list(courses),format_func=label)
+        if st.button('Cargar secciones de los cursos seleccionados'):
+            s.sections={}; errors=[]
+            for cid in chosen:
+                try: s.sections[cid]={str(x['id']):x.get('name',str(x['id'])) for x in s.api.list_sections(cid)}
+                except Exception: errors.append(label(cid))
+            if errors: st.warning('No se pudieron cargar: '+', '.join(errors))
+        selection={}
+        for cid in chosen:
+            if cid not in s.sections: continue
+            sec=s.sections[cid]; allsec=st.checkbox('Todas las secciones · '+label(cid),value=True,key='all'+cid)
+            selected=list(sec) if allsec else st.multiselect('Secciones · '+label(cid),list(sec),format_func=lambda k:sec[k],key='sec'+cid)
+            if selected: selection[cid]={k:sec[k] for k in selected}
+        cohorts=sorted({r['cohorte'] for r in registry}); cohort=st.multiselect('Cohortes del padrón (vacío = todas)',cohorts)
+        if st.button('Generar resultados',type='primary',disabled=not selection or set(chosen)-set(s.sections)!=set()):
+            now=datetime.now(timezone.utc); regs=[r for r in registry if not cohort or r['cohorte'] in cohort]; rows=[]; details=[]; errors=[]; bar=st.progress(0)
+            for i,(cid,sec) in enumerate(selection.items()):
+                try:
+                    a,b=scan_course(s.api,courses[cid],sec,regs,now); rows+=a; details+=b
+                except Exception: errors.append(label(cid))
+                bar.progress((i+1)/len(selection),text=label(cid))
+            s.results=pd.DataFrame(reconcile(rows)); s.details=pd.DataFrame(details); s.errors=errors; s.scope={'cursos':selection,'cohortes':cohort,'fecha':now.isoformat()}; s.registry_at_cut=regs
+            st.success(f'{len(rows)} resultados estudiante-curso. Abra Resultados.')
+            if errors: st.warning('Informe parcial: '+', '.join(errors))
+elif page=='Gestión de becarios':
+    st.subheader('Padrón institucional')
+    display=pd.DataFrame(registry).drop(columns=['correo_personal'],errors='ignore'); st.dataframe(display,hide_index=True,use_container_width=True)
+    if not admin: st.info('Solo administradores pueden modificar el padrón.'); st.stop()
+    st.subheader('Importación masiva')
+    files=st.file_uploader('Excel o CSV',type=['xlsx','csv'],accept_multiple_files=True)
+    cohorts={f.name:st.text_input('Cohorte · '+f.name,key='coh'+f.name) for f in files}
+    if st.button('Preparar vista previa',disabled=not files):
+        s.pop('preview',None)
+        try:
+            records=[]; issues=[]
+            for f in files:
+                a,b=import_file(f.getvalue(),f.name,cohorts[f.name]); records+=a; issues+=b
+            groups={}; conflicts=[]
+            for r in records:
+                k=(r['carne'],r['cohorte']); old=groups.get(k)
+                if old and any(old[f]!=r[f] for f in FIELDS+['estado']): conflicts.append(k)
+                else: groups[k]=r
+            s.preview=[r for k,r in groups.items() if k not in conflicts]; s.issues=issues+[f'Carné {k[0]} / {k[1]}: duplicado conflictivo excluido.' for k in set(conflicts)]
+        except Exception as e: st.error(str(e))
+    if 'preview' in s:
+        if s.issues: st.warning('\n'.join(s.issues))
+        existing={(r['carne'],r['cohorte']):r for r in registry}; preview=pd.DataFrame(s.preview)
+        st.dataframe(preview.drop(columns=['correo_personal'],errors='ignore'),hide_index=True)
+        updates=sum((r['carne'],r['cohorte']) in existing for r in s.preview); st.caption(f'{len(s.preview)} registros válidos; {updates} actualizarían registros existentes.')
+        confirm=st.checkbox('Confirmo la cohorte y autorizo actualizar los registros existentes, incluidos sus estados.')
+        if st.button('Guardar en Supabase',disabled=not confirm or not s.preview):
+            try:
+                db.upsert(s.preview); n=len(s.preview); s.pop('preview'); db.insert('importaciones',{'archivo':'Carga múltiple','cantidad':n}); st.success('Padrón guardado.'); st.rerun()
+            except Exception as e: st.error(str(e))
+    st.subheader('Alta o actualización individual')
+    opts={f"{r['carne']} | {r['cohorte']}":r for r in registry}; target=st.selectbox('Registro',['Nuevo']+list(opts)); old=opts.get(target,{})
+    with st.form('individual'+target):
+        record={f:st.text_input(f.replace('_',' ').title(),value=old.get(f,''),disabled=bool(old) and f in ('carne','cohorte')) for f in FIELDS}
+        status=['Por verificar','Vigente','No vigente']; record['estado']=st.selectbox('Estado',status,index=status.index(old.get('estado','Por verificar'))); submit=st.form_submit_button('Guardar registro')
+    if submit:
+        if not carne(record['carne']) or not all(record[f].strip() for f in ('nombre','cohorte','beca')): st.error('Complete carné numérico, nombre, cohorte y beca.')
+        else:
+            try:
+                record.update(carne=carne(record['carne']),correo=email(record['correo']),correo_personal=email(record['correo_personal']),fuente='Edición manual'); db.upsert([record]); st.success('Registro guardado.'); st.rerun()
+            except Exception as e: st.error(str(e))
+elif page=='Resultados':
+    if 'results' not in s: st.info('Genere primero un corte en Inicio y Canvas.'); st.stop()
+    df=s.results; st.caption('Corte: '+s.scope['fecha']);
+    if s.errors: st.error('Informe parcial: '+', '.join(s.errors)+'. No se puede guardar como corte completo.')
+    if df.empty: st.warning('No se obtuvieron inscripciones activas.'); st.stop()
+    confirmed=df['Estado beca']!='Sin confirmar'; matched=set(zip(df.loc[confirmed,'Carné'],df.loc[confirmed,'Cohorte'])); absent=pd.DataFrame([r for r in s.registry_at_cut if (r['carne'],r['cohorte']) not in matched]).drop(columns=['correo_personal'],errors='ignore')
+    a,b,c=st.columns(3); a.metric('Estudiantes consultados',df['ID Canvas'].nunique()); b.metric('Con registro vinculado',df.loc[confirmed,'ID Canvas'].nunique()); c.metric('Registros sin vincular en alcance',len(absent))
+    mode=st.radio('Población',['Con registro de beca','Todos','Sin vinculación confirmada'],horizontal=True); view=df[confirmed] if mode=='Con registro de beca' else df[~confirmed] if mode=='Sin vinculación confirmada' else df
+    for col in ['Cohorte','Beca','Empresa','Estado beca','Curso','Riesgo desconexión']:
+        selected=st.multiselect(col,sorted(view[col].dropna().unique().tolist()),key='filter'+col)
+        if selected: view=view[view[col].isin(selected)]
+    st.caption('Los promedios son simples, solo con notas disponibles. Sin dato no equivale a cero. El avance considera actividades vencidas aplicables con información disponible.')
+    summary=consolidate(view); tabs=st.tabs(['Consolidado','Detalle por curso','Ficha individual','Sin vincular','Validación','Por beca'])
+    with tabs[0]:
+        st.dataframe(summary,hide_index=True); chart=view.groupby('Curso')['Nota actual %'].mean(); st.bar_chart(chart)
+    with tabs[1]: st.dataframe(view,hide_index=True)
+    with tabs[2]:
+        ids={str(r['ID Canvas']):f"{r['Estudiante']} · {r['Carné']} · {r['ID Canvas']}" for _,r in view.drop_duplicates('ID Canvas').iterrows()}
+        if ids:
+            uid=st.selectbox('Estudiante',list(ids),format_func=ids.get); st.dataframe(view[view['ID Canvas']==uid],hide_index=True)
+    with tabs[3]: st.caption('No vinculado en los cursos consultados; no implica que el estudiante no esté inscrito.'); st.dataframe(absent,hide_index=True)
+    with tabs[4]: st.dataframe(df[~confirmed],hide_index=True); st.caption('Corrija datos del padrón o cohorte y vuelva a generar. No se vincula automáticamente por nombre.')
+    executive=view.groupby(['Beca','Empresa'],dropna=False).agg(Becarios=('ID Canvas','nunique'),Resultados=('ID curso','size'),Nota_media=('Nota actual %','mean'),Avance_medio=('Avance %','mean')).reset_index()
+    with tabs[5]:
+        st.caption('Medias por inscripción estudiante-curso; no ponderadas por créditos.')
+        st.dataframe(executive,hide_index=True)
+    detail=s.details; detail=detail.merge(view[['ID Canvas','ID curso']].drop_duplicates(),on=['ID Canvas','ID curso']) if not detail.empty else detail
+    st.download_button('Descargar informe Excel',excel({'Consolidado':summary,'Por curso':view,'Actividades':detail,'Por beca':executive,'Sin vincular':absent,'Alcance':pd.DataFrame([{'Fecha':s.scope['fecha'],'Cursos y secciones':json.dumps(s.scope['cursos'],ensure_ascii=False),'Cohortes':', '.join(s.scope['cohortes']) or 'Todas','Errores':', '.join(s.errors) or 'Ninguno'}])}),'SISBE_resultados.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    if admin and st.button('Guardar corte completo en historial',disabled=bool(s.errors)):
+        try: db.insert('cortes',{'alcance':s.scope,'resultados':json.loads(df.to_json(orient='records'))}); st.success('Corte guardado.')
+        except Exception as e: st.error(str(e))
+else:
+    st.subheader('Historial de cortes')
+    cuts=db.rows('cortes',{'select':'id,fecha,alcance','order':'fecha.desc'}); labels={c['id']:c['fecha'] for c in cuts}
+    if not cuts: st.info('Todavía no hay cortes guardados.')
+    else:
+        selected=st.selectbox('Corte',list(labels),format_func=labels.get); cut=db.rows('cortes',{'id':'eq.'+selected,'select':'resultados,alcance'})[0]; df=pd.DataFrame(cut['resultados']); st.dataframe(df,hide_index=True); st.download_button('Descargar corte',excel({'Consolidado':consolidate(df),'Por curso':df}),'corte.xlsx')
